@@ -1125,7 +1125,7 @@ describe("Task 5, 6 & 9 — QR Code End-to-End, Security & Vercel Deployment Rea
       /20261103000400_phase7_live_multiplayer_and_exam_engine\.sql/
     );
 
-    // Verify all 5 migrations exist in ordered sequence and Phase 7 SQL contains all required columns & grants
+    // Verify all 6 migrations exist in ordered sequence and Phase 7 SQL contains all required columns & grants
     const migrationsDir = path.join(process.cwd(), "supabase", "migrations");
     const files = fs.readdirSync(migrationsDir).sort();
     assert.deepEqual(files, [
@@ -1134,6 +1134,7 @@ describe("Task 5, 6 & 9 — QR Code End-to-End, Security & Vercel Deployment Rea
       "20261103000200_phase5_auth_and_security_hardening.sql",
       "20261103000300_phase6_classroom_and_quiz_management.sql",
       "20261103000400_phase7_live_multiplayer_and_exam_engine.sql",
+      "20261103000500_phase8_concurrency_sync_and_performance.sql",
     ]);
 
     const phase7Sql = fs.readFileSync(
@@ -1172,3 +1173,4 @@ describe("Task 5, 6 & 9 — QR Code End-to-End, Security & Vercel Deployment Rea
     }
   });
 });
+

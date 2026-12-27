@@ -1,10 +1,10 @@
 "use client";
 
-import { useState, useTransition } from "react";
+import { useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Gamepad2, ShieldCheck, Sparkles, User } from "lucide-react";
 
-import { joinGameSessionByPinAction } from "@/app/actions/game-session.actions";
+import { joinSessionApi } from "@/lib/client/session-api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -27,15 +27,17 @@ export function StudentJoinForm({
   autoPopulatedFromUrl = false,
 }: StudentJoinFormProps) {
   const router = useRouter();
-  const [isPending, startTransition] = useTransition();
+  const [isPending, setIsPending] = useState(false);
+  const submittingRef = useRef(false);
 
   const initialCleanPin = defaultPin.replace(/\D/g, "").slice(0, 6);
   const [gamePin, setGamePin] = useState(initialCleanPin);
   const [nickname, setNickname] = useState("");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
-  function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
+  async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (submittingRef.current) return;
     setErrorMessage(null);
 
     const cleanPin = gamePin.replace(/\D/g, "").trim();
@@ -51,19 +53,27 @@ export function StudentJoinForm({
       return;
     }
 
-    startTransition(async () => {
-      const result = await joinGameSessionByPinAction({
+    submittingRef.current = true;
+    setIsPending(true);
+    try {
+      const result = await joinSessionApi({
         gamePin: cleanPin,
         nickname: cleanNickname,
       });
 
       if (!result.success) {
         setErrorMessage(result.error.message);
+        submittingRef.current = false;
+        setIsPending(false);
         return;
       }
 
       router.push(`/play/${result.data.sessionId}`);
-    });
+    } catch {
+      setErrorMessage("Unable to join session right now. Please try again.");
+      submittingRef.current = false;
+      setIsPending(false);
+    }
   }
 
   return (

@@ -81,3 +81,47 @@ export function getSupabaseSecretKey(): string {
 
   return secretKey;
 }
+
+/**
+ * Parses optional comma-separated read-replica Supabase URLs for round-robin
+ * read load balancing. Invalid URLs are ignored safely.
+ */
+export function getSupabaseReadReplicaUrls(): readonly string[] {
+  const raw = readCleanedEnv(process.env.SUPABASE_READ_REPLICA_URLS);
+  if (!raw) {
+    return [];
+  }
+
+  const seen = new Set<string>();
+  const validUrls: string[] = [];
+
+  for (const part of raw.split(",")) {
+    const cleaned = part.trim().replace(/\/+$/, "");
+    if (!cleaned) continue;
+    try {
+      const parsed = new URL(cleaned);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        if (!seen.has(cleaned)) {
+          seen.add(cleaned);
+          validUrls.push(cleaned);
+        }
+      }
+    } catch {
+      // Ignore malformed replica entries
+    }
+  }
+
+  return validUrls;
+}
+
+/**
+ * Returns the configured pooled Supabase client worker count, clamped to [1, 16].
+ * Defaults to 4.
+ */
+export function getSupabasePoolSize(): number {
+  const raw = readCleanedEnv(process.env.SUPABASE_CLIENT_POOL_SIZE);
+  if (!raw) return 4;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || Number.isNaN(parsed)) return 4;
+  return Math.min(16, Math.max(1, parsed));
+}

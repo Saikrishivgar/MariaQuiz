@@ -23,14 +23,11 @@ import {
 } from "lucide-react";
 
 import {
-  advanceToNextQuestionAction,
-  endGameSessionAction,
-  getTeacherHostedSessionDetailAction,
-  removeParticipantFromSessionAction,
-  startGameSessionAction,
-  togglePauseGameSessionAction,
-  updateLiveQuestionPhaseAction,
-} from "@/app/actions/game-session.actions";
+  controlSessionApi,
+  createDebouncedSingleflightSync,
+  fetchSessionSnapshot,
+  type DebouncedSingleflightSync,
+} from "@/lib/client/session-api";
 import { QrCodeSvg } from "@/components/shared/qr-code-svg";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -49,6 +46,8 @@ import {
   REALTIME_EVENTS,
 } from "@/lib/supabase/realtime";
 import type {
+  GameSessionRecord,
+  GameSessionStateBroadcast,
   RealtimeParticipantPresence,
   TeacherHostedSessionDetail,
 } from "@/types";
@@ -74,6 +73,11 @@ export function TeacherSessionHostConsole({
 
   const channelRef = useRef<RealtimeChannel | null>(null);
   const autoClosedQuestionIndexRef = useRef<number | null>(null);
+  const controlInFlightRef = useRef<boolean>(false);
+  const etagRef = useRef<string | null>(null);
+  const clockOffsetMsRef = useRef<number>(0);
+  const realtimeConnectedRef = useRef<boolean>(false);
+  const syncControllerRef = useRef<DebouncedSingleflightSync | null>(null);
   const session = detail.session;
   const questions = detail.questions;
   const currentQuestion = questions[session.currentQuestionIndex] ?? null;
@@ -93,15 +97,52 @@ export function TeacherSessionHostConsole({
     }
   }, [appBaseUrl, session.gamePin]);
 
-  const refreshDetail = useCallback(async () => {
-    const res = await getTeacherHostedSessionDetailAction(session.id);
-    if (res.success) {
-      setDetail(res.data);
+  const performDetailFetch = useCallback(async () => {
+    try {
+      const response = await fetchSessionSnapshot(session.id, "teacher", {
+        etag: etagRef.current,
+      });
+
+      if (response.serverNow) {
+        const serverMs = Date.parse(response.serverNow);
+        if (!Number.isNaN(serverMs)) {
+          clockOffsetMsRef.current = serverMs - Date.now();
+        }
+      }
+
+      if (response.notModified) {
+        etagRef.current = response.etag;
+        return;
+      }
+
+      if (response.result.success) {
+        etagRef.current = response.etag;
+        setDetail(response.result.data);
+      }
+    } catch {
+      // Transient network errors are handled on the next poll
     }
   }, [session.id]);
 
-  // Subscribe to Supabase Realtime channel (Presence + Broadcast + Postgres changes)
+  const refreshDetail = useCallback(
+    async (immediate = true) => {
+      if (syncControllerRef.current) {
+        syncControllerRef.current.trigger(immediate);
+        return;
+      }
+      await performDetailFetch();
+    },
+    [performDetailFetch]
+  );
+
+  // Subscribe to teacher-scoped Supabase Realtime channel with debounced singleflight sync
   useEffect(() => {
+    const syncController = createDebouncedSingleflightSync(
+      performDetailFetch,
+      300
+    );
+    syncControllerRef.current = syncController;
+
     let channel: RealtimeChannel | null = null;
     try {
       const supabase = createClient();
@@ -117,29 +158,78 @@ export function TeacherSessionHostConsole({
             );
           },
           onDatabaseSyncRequested: () => {
-            void refreshDetail();
+            syncController.trigger(false);
           },
         },
-        `teacher:${session.hostTeacherId}`
+        `teacher:${session.hostTeacherId}`,
+        { role: "teacher" }
       );
-      channel.subscribe();
+      channel.subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          realtimeConnectedRef.current = true;
+        } else if (
+          status === "CHANNEL_ERROR" ||
+          status === "TIMED_OUT" ||
+          status === "CLOSED"
+        ) {
+          realtimeConnectedRef.current = false;
+        }
+      });
       channelRef.current = channel;
     } catch {
-      // Fallback polling handles environments where browser WebSocket is blocked
+      realtimeConnectedRef.current = false;
     }
 
-    const pollInterval = setInterval(() => {
-      void refreshDetail();
-    }, 4000);
+    let disposed = false;
+    let pollTimeout: ReturnType<typeof setTimeout> | null = null;
+    const scheduleNextPoll = () => {
+      if (disposed) return;
+      const baseMs = realtimeConnectedRef.current ? 10_000 : 3_500;
+      const jitterMs = realtimeConnectedRef.current
+        ? Math.floor(Math.random() * 3_000) - 1_500
+        : Math.floor(Math.random() * 1_000) - 500;
+      pollTimeout = setTimeout(() => {
+        syncController.trigger(true);
+        scheduleNextPoll();
+      }, baseMs + jitterMs);
+    };
+    scheduleNextPoll();
 
     return () => {
-      clearInterval(pollInterval);
+      disposed = true;
+      if (pollTimeout) clearTimeout(pollTimeout);
+      syncController.cancel();
+      syncControllerRef.current = null;
       if (channel) {
         void channel.unsubscribe();
       }
       channelRef.current = null;
     };
-  }, [session.id, session.hostTeacherId, refreshDetail]);
+  }, [session.id, session.hostTeacherId, performDetailFetch]);
+
+  const broadcastSessionRecord = useCallback(
+    (updated: GameSessionRecord) => {
+      if (!channelRef.current) return;
+      const payload: GameSessionStateBroadcast = {
+        sessionId: updated.id,
+        sessionType: updated.sessionType,
+        mode: updated.mode,
+        status: updated.status,
+        questionPhase: updated.questionPhase,
+        currentQuestionIndex: updated.currentQuestionIndex,
+        questionStartedAt: updated.questionStartedAt,
+        questionDeadlineAt: updated.questionDeadlineAt,
+        examDeadlineAt: updated.examDeadlineAt,
+        updatedAt: new Date().toISOString(),
+      };
+      void channelRef.current.send({
+        type: "broadcast",
+        event: REALTIME_EVENTS.SESSION_STATE_CHANGE,
+        payload,
+      });
+    },
+    []
+  );
 
   // Synchronized countdown timer
   const activeDeadline =
@@ -155,7 +245,10 @@ export function TeacherSessionHostConsole({
     }
 
     const updateTick = () => {
-      const secs = computeRemainingSeconds(activeDeadline);
+      const secs = computeRemainingSeconds(
+        activeDeadline,
+        clockOffsetMsRef.current
+      );
       setRemainingSeconds(secs);
 
       // Automatically close an open Live Competition question when countdown hits 0
@@ -163,27 +256,26 @@ export function TeacherSessionHostConsole({
         secs <= 0 &&
         session.sessionType === "live_competition" &&
         session.questionPhase === "question_open" &&
-        autoClosedQuestionIndexRef.current !== session.currentQuestionIndex
+        autoClosedQuestionIndexRef.current !== session.currentQuestionIndex &&
+        !controlInFlightRef.current
       ) {
         autoClosedQuestionIndexRef.current = session.currentQuestionIndex;
-        void updateLiveQuestionPhaseAction(
-          session.id,
-          "question_closed"
-        ).then((res) => {
-          if (res.success && channelRef.current) {
-            void channelRef.current.send({
-              type: "broadcast",
-              event: REALTIME_EVENTS.SESSION_STATE_CHANGE,
-              payload: {
-                sessionId: session.id,
-                status: res.data.status,
-                currentQuestionIndex: res.data.currentQuestionIndex,
-                updatedAt: new Date().toISOString(),
-              },
-            });
-          }
-          void refreshDetail();
-        });
+        controlInFlightRef.current = true;
+        void controlSessionApi<GameSessionRecord>(session.id, {
+          action: "phase",
+          targetPhase: "question_closed",
+          expectedQuestionIndex: session.currentQuestionIndex,
+        })
+          .then((res) => {
+            if (res.success) {
+              broadcastSessionRecord(res.data);
+            }
+            etagRef.current = null;
+            return performDetailFetch();
+          })
+          .finally(() => {
+            controlInFlightRef.current = false;
+          });
       }
     };
 
@@ -197,25 +289,9 @@ export function TeacherSessionHostConsole({
     session.questionPhase,
     session.currentQuestionIndex,
     session.id,
-    refreshDetail,
+    broadcastSessionRecord,
+    performDetailFetch,
   ]);
-
-  function broadcastStateChange(
-    nextStatus: TeacherHostedSessionDetail["session"]["status"],
-    nextQuestionIndex: number
-  ) {
-    if (!channelRef.current) return;
-    void channelRef.current.send({
-      type: "broadcast",
-      event: REALTIME_EVENTS.SESSION_STATE_CHANGE,
-      payload: {
-        sessionId: session.id,
-        status: nextStatus,
-        currentQuestionIndex: nextQuestionIndex,
-        updatedAt: new Date().toISOString(),
-      },
-    });
-  }
 
   function handleCopyPin() {
     void navigator.clipboard.writeText(session.gamePin);
@@ -230,85 +306,146 @@ export function TeacherSessionHostConsole({
   }
 
   function handleStartSession() {
+    if (controlInFlightRef.current) return;
+    controlInFlightRef.current = true;
     setErrorMessage(null);
     startTransition(async () => {
-      const res = await startGameSessionAction(session.id);
-      if (!res.success) {
-        setErrorMessage(res.error.message);
-        return;
+      try {
+        const res = await controlSessionApi<GameSessionRecord>(session.id, {
+          action: "start",
+        });
+        if (!res.success) {
+          setErrorMessage(res.error.message);
+          return;
+        }
+        broadcastSessionRecord(res.data);
+        etagRef.current = null;
+        await performDetailFetch();
+      } finally {
+        controlInFlightRef.current = false;
       }
-      broadcastStateChange(res.data.status, res.data.currentQuestionIndex);
-      await refreshDetail();
     });
   }
 
   function handleChangeQuestionPhase(
     targetPhase: "question_closed" | "leaderboard"
   ) {
+    if (controlInFlightRef.current) return;
+    controlInFlightRef.current = true;
     setErrorMessage(null);
     startTransition(async () => {
-      const res = await updateLiveQuestionPhaseAction(session.id, targetPhase);
-      if (!res.success) {
-        setErrorMessage(res.error.message);
-        return;
+      try {
+        const res = await controlSessionApi<GameSessionRecord>(session.id, {
+          action: "phase",
+          targetPhase,
+          expectedQuestionIndex: session.currentQuestionIndex,
+        });
+        if (!res.success) {
+          setErrorMessage(res.error.message);
+          etagRef.current = null;
+          await performDetailFetch();
+          return;
+        }
+        broadcastSessionRecord(res.data);
+        etagRef.current = null;
+        await performDetailFetch();
+      } finally {
+        controlInFlightRef.current = false;
       }
-      broadcastStateChange(res.data.status, res.data.currentQuestionIndex);
-      await refreshDetail();
     });
   }
 
   function handleAdvanceNextQuestion() {
+    if (controlInFlightRef.current) return;
+    controlInFlightRef.current = true;
     setErrorMessage(null);
     startTransition(async () => {
-      const res = await advanceToNextQuestionAction(session.id);
-      if (!res.success) {
-        setErrorMessage(res.error.message);
-        return;
+      try {
+        const res = await controlSessionApi<GameSessionRecord>(session.id, {
+          action: "next",
+          expectedQuestionIndex: session.currentQuestionIndex,
+        });
+        if (!res.success) {
+          setErrorMessage(res.error.message);
+          etagRef.current = null;
+          await performDetailFetch();
+          return;
+        }
+        broadcastSessionRecord(res.data);
+        etagRef.current = null;
+        await performDetailFetch();
+      } finally {
+        controlInFlightRef.current = false;
       }
-      broadcastStateChange(res.data.status, res.data.currentQuestionIndex);
-      await refreshDetail();
     });
   }
 
   function handleTogglePause() {
+    if (controlInFlightRef.current) return;
+    controlInFlightRef.current = true;
     setErrorMessage(null);
     const shouldPause = session.status !== "paused";
     startTransition(async () => {
-      const res = await togglePauseGameSessionAction(session.id, shouldPause);
-      if (!res.success) {
-        setErrorMessage(res.error.message);
-        return;
+      try {
+        const res = await controlSessionApi<GameSessionRecord>(session.id, {
+          action: shouldPause ? "pause" : "resume",
+        });
+        if (!res.success) {
+          setErrorMessage(res.error.message);
+          return;
+        }
+        broadcastSessionRecord(res.data);
+        etagRef.current = null;
+        await performDetailFetch();
+      } finally {
+        controlInFlightRef.current = false;
       }
-      broadcastStateChange(res.data.status, res.data.currentQuestionIndex);
-      await refreshDetail();
     });
   }
 
   function handleEndSession() {
+    if (controlInFlightRef.current) return;
+    controlInFlightRef.current = true;
     setErrorMessage(null);
     startTransition(async () => {
-      const res = await endGameSessionAction(session.id);
-      if (!res.success) {
-        setErrorMessage(res.error.message);
-        return;
+      try {
+        const res = await controlSessionApi<GameSessionRecord>(session.id, {
+          action: "end",
+        });
+        if (!res.success) {
+          setErrorMessage(res.error.message);
+          return;
+        }
+        broadcastSessionRecord(res.data);
+        etagRef.current = null;
+        await performDetailFetch();
+      } finally {
+        controlInFlightRef.current = false;
       }
-      broadcastStateChange("completed", res.data.currentQuestionIndex);
-      await refreshDetail();
     });
   }
 
   function handleRemoveParticipant(participantId: string) {
+    if (controlInFlightRef.current) return;
+    controlInFlightRef.current = true;
     setErrorMessage(null);
     startTransition(async () => {
-      const res = await removeParticipantFromSessionAction(
-        session.id,
-        participantId
-      );
-      if (!res.success) {
-        setErrorMessage(res.error.message);
-        return;
+      try {
+        const res = await controlSessionApi<{
+          readonly removedParticipantId: string;
+        }>(session.id, {
+          action: "remove_participant",
+          participantId,
+        });
+        if (!res.success) {
+          setErrorMessage(res.error.message);
+          return;
+        }
+        etagRef.current = null;
+        await performDetailFetch();
+      } finally {
+        controlInFlightRef.current = false;
       }
-      await refreshDetail();
     });
   }
 

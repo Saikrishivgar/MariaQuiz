@@ -1,6 +1,12 @@
 import { cookies } from "next/headers";
 import type { SupabaseClient } from "@supabase/supabase-js";
 
+import { executeWithLoadBalancer } from "@/lib/backend/supabase-pool";
+import {
+  sessionMutex,
+  snapshotCache,
+  withConcurrencyRetry,
+} from "@/lib/backend/synchronization";
 import {
   createStudentSessionCredentials,
   hashStudentSessionToken,
@@ -8,7 +14,6 @@ import {
 } from "@/lib/supabase/auth";
 import { isSupabaseConfigured } from "@/lib/supabase/env";
 import { verifyStudentSessionIsolation } from "@/lib/supabase/game-security";
-import { createClient } from "@/lib/supabase/server";
 import {
   studentJoinSessionSchema,
   studentSessionCookieSchema,
@@ -113,101 +118,132 @@ export async function registerStudentParticipantSession(
 
   const { gamePin, nickname } = parsed.data;
   const { rawToken, tokenHash } = createStudentSessionCredentials();
+  const joinLockKey = `join:${gamePin}:${nickname.trim().toLowerCase()}`;
 
   try {
-    const supabase = deps.getSupabaseClient
-      ? await deps.getSupabaseClient()
-      : await createClient();
+    return await sessionMutex.runExclusive(joinLockKey, async () => {
+      const { data, error } = await withConcurrencyRetry(async () => {
+        if (deps.getSupabaseClient) {
+          const supabase = await deps.getSupabaseClient();
+          const res = await supabase.rpc("register_student_participant", {
+            p_game_pin: gamePin,
+            p_nickname: nickname,
+            p_token_hash: tokenHash,
+          });
+          if (
+            res.error &&
+            (res.error.code === "40001" || res.error.code === "40P01")
+          ) {
+            throw res.error;
+          }
+          return res;
+        }
 
-    const { data, error } = await supabase.rpc(
-      "register_student_participant",
-      {
-        p_game_pin: gamePin,
-        p_nickname: nickname,
-        p_token_hash: tokenHash,
-      }
-    );
+        return executeWithLoadBalancer("write", async (client) => {
+          const res = await client.rpc("register_student_participant", {
+            p_game_pin: gamePin,
+            p_nickname: nickname,
+            p_token_hash: tokenHash,
+          });
+          if (
+            res.error &&
+            (res.error.code === "40001" ||
+              res.error.code === "40P01" ||
+              res.error.code === "53300" ||
+              res.error.code === "57P03")
+          ) {
+            throw res.error;
+          }
+          return res;
+        });
+      });
 
-    if (error) {
-      const lower = error.message.toLowerCase();
-      if (
-        lower.includes("already taken") ||
-        lower.includes("uq_game_participants_session_nickname") ||
-        lower.includes("idx_game_participants_session_lower_nickname") ||
-        error.code === "23505"
-      ) {
+      if (error) {
+        const lower = error.message.toLowerCase();
+        if (
+          lower.includes("already taken") ||
+          lower.includes("uq_game_participants_session_nickname") ||
+          lower.includes("idx_game_participants_session_lower_nickname") ||
+          error.code === "23505"
+        ) {
+          return {
+            success: false,
+            error: {
+              code: "DUPLICATE_NICKNAME",
+              message:
+                "That nickname is already taken in this game session. Please choose another nickname.",
+            },
+          };
+        }
+
+        if (lower.includes("no active game session")) {
+          return {
+            success: false,
+            error: {
+              code: "SESSION_NOT_FOUND",
+              message: "No active game session was found for that 6-digit PIN.",
+            },
+          };
+        }
+
         return {
           success: false,
           error: {
-            code: "DUPLICATE_NICKNAME",
-            message:
-              "That nickname is already taken in this game session. Please choose another nickname.",
+            code: "STUDENT_JOIN_FAILED",
+            message: error.message,
           },
         };
       }
 
-      if (lower.includes("no active game session")) {
+      const row = Array.isArray(data) ? data[0] : null;
+      if (!row) {
         return {
           success: false,
           error: {
-            code: "SESSION_NOT_FOUND",
-            message: "No active game session was found for that 6-digit PIN.",
+            code: "STUDENT_JOIN_FAILED",
+            message: "Unable to initialize participant session.",
           },
         };
       }
 
-      return {
-        success: false,
-        error: {
-          code: "STUDENT_JOIN_FAILED",
-          message: error.message,
-        },
-      };
-    }
+      // Invalidate cached lobby/roster snapshots so projector & teacher see the join immediately
+      snapshotCache.invalidate(`projector:${row.session_id}`);
+      snapshotCache.invalidate(`teacher:${row.session_id}`);
+      snapshotCache.invalidatePrefix(`student:${row.session_id}:`);
 
-    const row = Array.isArray(data) ? data[0] : null;
-    if (!row) {
-      return {
-        success: false,
-        error: {
-          code: "STUDENT_JOIN_FAILED",
-          message: "Unable to initialize participant session.",
-        },
-      };
-    }
-
-    const cookiePayload: StudentSessionCookiePayload = {
-      participantId: row.participant_id,
-      sessionId: row.session_id,
-      gamePin: row.game_pin,
-      nickname: row.nickname,
-      rawToken,
-      role: "student",
-      joinedAt: row.joined_at,
-    };
-
-    const cookieStore = deps.getCookieStore
-      ? await deps.getCookieStore()
-      : ((await cookies()) as unknown as StudentCookieStore);
-
-    cookieStore.set(
-      STUDENT_SESSION_COOKIE_NAME,
-      JSON.stringify(cookiePayload),
-      buildStudentSessionCookieOptions(deps.isProduction)
-    );
-
-    return {
-      success: true,
-      data: {
+      const cookiePayload: StudentSessionCookiePayload = {
         participantId: row.participant_id,
         sessionId: row.session_id,
         gamePin: row.game_pin,
         nickname: row.nickname,
-        tokenHash,
+        rawToken,
         role: "student",
         joinedAt: row.joined_at,
-      },
-    };
+      };
+
+      const cookieStore = deps.getCookieStore
+        ? await deps.getCookieStore()
+        : ((await cookies()) as unknown as StudentCookieStore);
+
+      cookieStore.set(
+        STUDENT_SESSION_COOKIE_NAME,
+        JSON.stringify(cookiePayload),
+        buildStudentSessionCookieOptions(deps.isProduction)
+      );
+
+      return {
+        success: true,
+        data: {
+          participantId: row.participant_id,
+          sessionId: row.session_id,
+          gamePin: row.game_pin,
+          nickname: row.nickname,
+          tokenHash,
+          role: "student",
+          joinedAt: row.joined_at,
+        },
+      };
+    });
   } catch (err) {
     const rawMsg =
       err instanceof Error ? err.message : "Failed to join game session.";
@@ -362,18 +398,24 @@ export async function validateProtectedStudentOperation(
 
     // Use the PostgreSQL SECURITY DEFINER RPC `verify_student_participant_token`
     // so student verification never requires SUPABASE_SECRET_KEY in `.env.local`.
-    const supabase = deps.getSupabaseClient
-      ? await deps.getSupabaseClient()
-      : await createClient();
-
-    const { data: rpcRows, error: rpcError } = await supabase.rpc(
-      "verify_student_participant_token",
-      {
-        p_session_id: params.targetSessionId,
-        p_participant_id: params.targetParticipantId,
-        p_token_hash: computedTokenHash,
-      }
-    );
+    const { data: rpcRows, error: rpcError } = deps.getSupabaseClient
+      ? await (await deps.getSupabaseClient()).rpc(
+          "verify_student_participant_token",
+          {
+            p_session_id: params.targetSessionId,
+            p_participant_id: params.targetParticipantId,
+            p_token_hash: computedTokenHash,
+          }
+        )
+      : await executeWithLoadBalancer("read", (client) =>
+          Promise.resolve(
+            client.rpc("verify_student_participant_token", {
+              p_session_id: params.targetSessionId,
+              p_participant_id: params.targetParticipantId,
+              p_token_hash: computedTokenHash,
+            })
+          )
+        );
 
     const verifiedRow = Array.isArray(rpcRows) ? rpcRows[0] : null;
     if (rpcError || !verifiedRow) {

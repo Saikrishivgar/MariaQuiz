@@ -19,11 +19,13 @@ import {
 } from "lucide-react";
 
 import {
-  getStudentGameplaySnapshotAction,
-  saveStudentExamDraftAnswerAction,
-  submitLiveCompetitionAnswerAction,
-  submitStudentExamAction,
-} from "@/app/actions/game-session.actions";
+  createDebouncedSingleflightSync,
+  fetchSessionSnapshot,
+  saveExamDraftApi,
+  submitExamApi,
+  submitLiveAnswerApi,
+  type DebouncedSingleflightSync,
+} from "@/lib/client/session-api";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -39,7 +41,10 @@ import {
   createGameSessionChannel,
   REALTIME_EVENTS,
 } from "@/lib/supabase/realtime";
-import type { StudentGameplaySnapshot } from "@/types";
+import type {
+  GameSessionStateBroadcast,
+  StudentGameplaySnapshot,
+} from "@/types";
 
 interface StudentGameplayViewProps {
   readonly initialSnapshot: StudentGameplaySnapshot;
@@ -70,16 +75,73 @@ export function StudentGameplayView({
 
   const questionRenderedAtRef = useRef<number>(0);
   const autoSubmittedExamRef = useRef<boolean>(false);
+  const submittingQuestionIdRef = useRef<string | null>(null);
   const channelRef = useRef<RealtimeChannel | null>(null);
+  const etagRef = useRef<string | null>(null);
+  const clockOffsetMsRef = useRef<number>(0);
+  const lastServerNowMsRef = useRef<number>(0);
+  const realtimeConnectedRef = useRef<boolean>(false);
+  const syncControllerRef = useRef<DebouncedSingleflightSync | null>(null);
 
   const { session, participant } = snapshot;
 
-  const refreshSnapshot = useCallback(async () => {
-    const res = await getStudentGameplaySnapshotAction(session.id);
-    if (res.success) {
-      setSnapshot(res.data);
+  // Initialize server clock offset & monotonic timestamp from initial SSR snapshot
+  useEffect(() => {
+    const parsedServerNow = Date.parse(initialSnapshot.serverNow);
+    if (!Number.isNaN(parsedServerNow)) {
+      clockOffsetMsRef.current = parsedServerNow - Date.now();
+      lastServerNowMsRef.current = parsedServerNow;
+    }
+  }, [initialSnapshot.serverNow]);
+
+  const performSnapshotFetch = useCallback(async () => {
+    try {
+      const response = await fetchSessionSnapshot(session.id, "student", {
+        etag: etagRef.current,
+      });
+
+      if (response.serverNow) {
+        const serverMs = Date.parse(response.serverNow);
+        if (!Number.isNaN(serverMs)) {
+          clockOffsetMsRef.current = serverMs - Date.now();
+        }
+      }
+
+      if (response.notModified) {
+        etagRef.current = response.etag;
+        return;
+      }
+
+      if (response.result.success) {
+        const incomingMs = Date.parse(response.result.data.serverNow);
+        if (
+          !Number.isNaN(incomingMs) &&
+          incomingMs < lastServerNowMsRef.current
+        ) {
+          // Drop stale out-of-order response
+          return;
+        }
+        if (!Number.isNaN(incomingMs)) {
+          lastServerNowMsRef.current = incomingMs;
+        }
+        etagRef.current = response.etag;
+        setSnapshot(response.result.data);
+      }
+    } catch {
+      // Transient network errors are handled gracefully on the next poll
     }
   }, [session.id]);
+
+  const refreshSnapshot = useCallback(
+    async (immediate = true) => {
+      if (syncControllerRef.current) {
+        syncControllerRef.current.trigger(immediate);
+        return;
+      }
+      await performSnapshotFetch();
+    },
+    [performSnapshotFetch]
+  );
 
   // Reset response timer whenever the active live question changes
   const activeLiveQuestionId = snapshot.activeQuestion?.question_id ?? null;
@@ -87,8 +149,14 @@ export function StudentGameplayView({
     questionRenderedAtRef.current = Date.now();
   }, [activeLiveQuestionId, session.currentQuestionIndex]);
 
-  // Subscribe to Realtime channel & announce student Presence
+  // Subscribe to student-scoped Realtime channel (no O(N^2) participant update storms)
   useEffect(() => {
+    const syncController = createDebouncedSingleflightSync(
+      performSnapshotFetch,
+      200
+    );
+    syncControllerRef.current = syncController;
+
     let channel: RealtimeChannel | null = null;
     try {
       const supabase = createClient();
@@ -96,41 +164,88 @@ export function StudentGameplayView({
         supabase,
         session.id,
         {
-          onSessionStateChange: () => {
-            void refreshSnapshot();
+          onSessionStateChange: (broadcast: GameSessionStateBroadcast) => {
+            // Apply immediate optimistic phase transition before authoritative snapshot arrives
+            setSnapshot((prev) => ({
+              ...prev,
+              session: {
+                ...prev.session,
+                status: broadcast.status ?? prev.session.status,
+                questionPhase:
+                  broadcast.questionPhase ?? prev.session.questionPhase,
+                currentQuestionIndex:
+                  typeof broadcast.currentQuestionIndex === "number"
+                    ? broadcast.currentQuestionIndex
+                    : prev.session.currentQuestionIndex,
+                questionDeadlineAt:
+                  broadcast.questionDeadlineAt !== undefined
+                    ? broadcast.questionDeadlineAt
+                    : prev.session.questionDeadlineAt,
+                examDeadlineAt:
+                  broadcast.examDeadlineAt !== undefined
+                    ? broadcast.examDeadlineAt
+                    : prev.session.examDeadlineAt,
+              },
+            }));
+            etagRef.current = null;
+            syncController.trigger(false);
           },
           onLeaderboardUpdated: () => {
-            void refreshSnapshot();
+            etagRef.current = null;
+            syncController.trigger(false);
           },
           onDatabaseSyncRequested: () => {
-            void refreshSnapshot();
+            syncController.trigger(false);
           },
         },
-        participant.id
+        participant.id,
+        { role: "student" }
       );
 
       channel.subscribe(async (status) => {
         if (status === "SUBSCRIBED" && channel) {
+          realtimeConnectedRef.current = true;
           await channel.track({
             participantId: participant.id,
             nickname: participant.nickname,
             joinedAt: participant.joinedAt,
             isConnected: true,
           });
+        } else if (
+          status === "CHANNEL_ERROR" ||
+          status === "TIMED_OUT" ||
+          status === "CLOSED"
+        ) {
+          realtimeConnectedRef.current = false;
         }
       });
 
       channelRef.current = channel;
     } catch {
-      // Polling fallback handles offline/restricted WebSocket environments
+      realtimeConnectedRef.current = false;
     }
 
-    const pollTimer = setInterval(() => {
-      void refreshSnapshot();
-    }, 3500);
+    // Adaptive jittered polling: slow heartbeat when Realtime is healthy, faster fallback when disconnected
+    let disposed = false;
+    let pollTimeout: ReturnType<typeof setTimeout> | null = null;
+    const scheduleNextPoll = () => {
+      if (disposed) return;
+      const baseMs = realtimeConnectedRef.current ? 14_000 : 4_000;
+      const jitterMs = realtimeConnectedRef.current
+        ? Math.floor(Math.random() * 4_000) - 2_000
+        : Math.floor(Math.random() * 1_000) - 500;
+      pollTimeout = setTimeout(() => {
+        syncController.trigger(true);
+        scheduleNextPoll();
+      }, baseMs + jitterMs);
+    };
+    scheduleNextPoll();
 
     return () => {
-      clearInterval(pollTimer);
+      disposed = true;
+      if (pollTimeout) clearTimeout(pollTimeout);
+      syncController.cancel();
+      syncControllerRef.current = null;
       if (channel) {
         void channel.unsubscribe();
       }
@@ -141,7 +256,7 @@ export function StudentGameplayView({
     participant.id,
     participant.nickname,
     participant.joinedAt,
-    refreshSnapshot,
+    performSnapshotFetch,
   ]);
 
   // Synchronized countdown timer + Exam auto-submit on expiration
@@ -158,7 +273,10 @@ export function StudentGameplayView({
     }
 
     const updateTimer = () => {
-      const secs = computeRemainingSeconds(activeDeadline);
+      const secs = computeRemainingSeconds(
+        activeDeadline,
+        clockOffsetMsRef.current
+      );
       setRemainingSeconds(secs);
 
       // Auto-submit exam if timer expires and student hasn't submitted yet
@@ -175,10 +293,13 @@ export function StudentGameplayView({
             questionId: q.question_id,
             selectedOptionId: q.savedSelectedOptionId!,
           }));
-        void submitStudentExamAction({
+        void submitExamApi({
           sessionId: session.id,
           answers,
-        }).then(() => refreshSnapshot());
+        }).then(() => {
+          etagRef.current = null;
+          return performSnapshotFetch();
+        });
       }
     };
 
@@ -192,7 +313,7 @@ export function StudentGameplayView({
     session.id,
     participant.hasSubmittedExam,
     snapshot.examQuestions,
-    refreshSnapshot,
+    performSnapshotFetch,
   ]);
 
   const activeQ = snapshot.activeQuestion;
@@ -204,52 +325,61 @@ export function StudentGameplayView({
     if (
       !activeQ ||
       submittedForActiveQ !== null ||
+      submittingQuestionIdRef.current === activeQ.question_id ||
       session.questionPhase !== "question_open" ||
       remainingSeconds <= 0
     ) {
       return;
     }
 
+    submittingQuestionIdRef.current = activeQ.question_id;
     setErrorMessage(null);
 
     startTransition(async () => {
-      const startedMs = questionRenderedAtRef.current;
-      const elapsedMs =
-        startedMs > 0 ? Math.max(0, Date.now() - startedMs) : 1000;
-      const res = await submitLiveCompetitionAnswerAction({
-        sessionId: session.id,
-        questionId: activeQ.question_id,
-        selectedOptionId: optionId,
-        responseTimeMs: elapsedMs,
-      });
-
-      if (!res.success) {
-        setErrorMessage(res.error.message);
-        await refreshSnapshot();
-        return;
-      }
-
-      setLocalAnsweredByQuestionId((prev) => ({
-        ...prev,
-        [activeQ.question_id]: {
-          selectedOptionId: res.data.selectedOptionId,
-          isCorrect: null,
-          pointsAwarded: null,
-        },
-      }));
-
-      if (channelRef.current) {
-        void channelRef.current.send({
-          type: "broadcast",
-          event: REALTIME_EVENTS.PARTICIPANT_ANSWERED,
-          payload: {
-            sessionId: session.id,
-            participantId: participant.id,
-          },
+      try {
+        const startedMs = questionRenderedAtRef.current;
+        const elapsedMs =
+          startedMs > 0 ? Math.max(0, Date.now() - startedMs) : 1000;
+        const res = await submitLiveAnswerApi({
+          sessionId: session.id,
+          questionId: activeQ.question_id,
+          selectedOptionId: optionId,
+          responseTimeMs: elapsedMs,
         });
-      }
 
-      await refreshSnapshot();
+        if (!res.success) {
+          setErrorMessage(res.error.message);
+          submittingQuestionIdRef.current = null;
+          etagRef.current = null;
+          await performSnapshotFetch();
+          return;
+        }
+
+        setLocalAnsweredByQuestionId((prev) => ({
+          ...prev,
+          [activeQ.question_id]: {
+            selectedOptionId: res.data.selectedOptionId,
+            isCorrect: null,
+            pointsAwarded: null,
+          },
+        }));
+
+        if (channelRef.current) {
+          void channelRef.current.send({
+            type: "broadcast",
+            event: REALTIME_EVENTS.PARTICIPANT_ANSWERED,
+            payload: {
+              sessionId: session.id,
+              participantId: participant.id,
+            },
+          });
+        }
+
+        etagRef.current = null;
+        await performSnapshotFetch();
+      } finally {
+        submittingQuestionIdRef.current = null;
+      }
     });
   }
 
@@ -269,7 +399,7 @@ export function StudentGameplayView({
     }));
 
     startTransition(async () => {
-      const res = await saveStudentExamDraftAnswerAction({
+      const res = await saveExamDraftApi({
         sessionId: session.id,
         questionId,
         selectedOptionId: optionId,
@@ -278,13 +408,15 @@ export function StudentGameplayView({
 
       if (!res.success) {
         setErrorMessage(res.error.message);
-        await refreshSnapshot();
+        etagRef.current = null;
+        await performSnapshotFetch();
       }
     });
   }
 
   function handleSubmitFinalExam() {
-    if (participant.hasSubmittedExam) return;
+    if (participant.hasSubmittedExam || autoSubmittedExamRef.current) return;
+    autoSubmittedExamRef.current = true;
     setErrorMessage(null);
 
     const answers = snapshot.examQuestions
@@ -295,12 +427,13 @@ export function StudentGameplayView({
       }));
 
     startTransition(async () => {
-      const res = await submitStudentExamAction({
+      const res = await submitExamApi({
         sessionId: session.id,
         answers,
       });
 
       if (!res.success) {
+        autoSubmittedExamRef.current = false;
         setErrorMessage(res.error.message);
         return;
       }
@@ -316,7 +449,8 @@ export function StudentGameplayView({
         });
       }
 
-      await refreshSnapshot();
+      etagRef.current = null;
+      await performSnapshotFetch();
     });
   }
 

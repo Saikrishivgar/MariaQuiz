@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import {
   Award,
@@ -17,7 +17,11 @@ import {
   Users,
 } from "lucide-react";
 
-import { getProjectorSessionSnapshotAction } from "@/app/actions/game-session.actions";
+import {
+  createDebouncedSingleflightSync,
+  fetchSessionSnapshot,
+  type DebouncedSingleflightSync,
+} from "@/lib/client/session-api";
 import { QrCodeSvg } from "@/components/shared/qr-code-svg";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -45,6 +49,19 @@ export function ProjectorSessionView({
   const [copiedUrl, setCopiedUrl] = useState(false);
 
   const { session } = snapshot;
+  const etagRef = useRef<string | null>(null);
+  const clockOffsetMsRef = useRef<number>(0);
+  const lastServerNowMsRef = useRef<number>(0);
+  const realtimeConnectedRef = useRef<boolean>(false);
+  const syncControllerRef = useRef<DebouncedSingleflightSync | null>(null);
+
+  useEffect(() => {
+    const parsedServerNow = Date.parse(initialSnapshot.serverNow);
+    if (!Number.isNaN(parsedServerNow)) {
+      clockOffsetMsRef.current = parsedServerNow - Date.now();
+      lastServerNowMsRef.current = parsedServerNow;
+    }
+  }, [initialSnapshot.serverNow]);
 
   const joinUrl = useMemo(() => {
     const browserOrigin =
@@ -73,15 +90,62 @@ export function ProjectorSessionView({
     setTimeout(() => setCopiedUrl(false), 2000);
   }
 
-  const refreshSnapshot = useCallback(async () => {
-    const res = await getProjectorSessionSnapshotAction(session.id);
-    if (res.success) {
-      setSnapshot(res.data);
+  const performSnapshotFetch = useCallback(async () => {
+    try {
+      const response = await fetchSessionSnapshot(session.id, "projector", {
+        etag: etagRef.current,
+      });
+
+      if (response.serverNow) {
+        const serverMs = Date.parse(response.serverNow);
+        if (!Number.isNaN(serverMs)) {
+          clockOffsetMsRef.current = serverMs - Date.now();
+        }
+      }
+
+      if (response.notModified) {
+        etagRef.current = response.etag;
+        return;
+      }
+
+      if (response.result.success) {
+        const incomingMs = Date.parse(response.result.data.serverNow);
+        if (
+          !Number.isNaN(incomingMs) &&
+          incomingMs < lastServerNowMsRef.current
+        ) {
+          return;
+        }
+        if (!Number.isNaN(incomingMs)) {
+          lastServerNowMsRef.current = incomingMs;
+        }
+        etagRef.current = response.etag;
+        setSnapshot(response.result.data);
+      }
+    } catch {
+      // Transient network errors are handled on the next scheduled poll
     }
   }, [session.id]);
 
-  // Subscribe to Realtime channel
+  const refreshSnapshot = useCallback(
+    async (immediate = true) => {
+      if (syncControllerRef.current) {
+        syncControllerRef.current.trigger(immediate);
+        return;
+      }
+      await performSnapshotFetch();
+    },
+    [performSnapshotFetch]
+  );
+
+  // Subscribe to projector-scoped Realtime channel with debounced singleflight sync
   useEffect(() => {
+    const syncController = createDebouncedSingleflightSync(
+      performSnapshotFetch,
+      250
+    );
+    syncControllerRef.current = syncController;
+
     let channel: RealtimeChannel | null = null;
     try {
       const supabase = createClient();
@@ -90,33 +154,60 @@ export function ProjectorSessionView({
         session.id,
         {
           onSessionStateChange: () => {
-            void refreshSnapshot();
+            etagRef.current = null;
+            syncController.trigger(false);
           },
           onLeaderboardUpdated: () => {
-            void refreshSnapshot();
+            etagRef.current = null;
+            syncController.trigger(false);
           },
           onDatabaseSyncRequested: () => {
-            void refreshSnapshot();
+            syncController.trigger(false);
           },
         },
-        `projector:${session.id}`
+        `projector:${session.id}`,
+        { role: "projector" }
       );
-      channel.subscribe();
+      channel.subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          realtimeConnectedRef.current = true;
+        } else if (
+          status === "CHANNEL_ERROR" ||
+          status === "TIMED_OUT" ||
+          status === "CLOSED"
+        ) {
+          realtimeConnectedRef.current = false;
+        }
+      });
     } catch {
-      // Polling fallback handles restricted WebSocket environments
+      realtimeConnectedRef.current = false;
     }
 
-    const pollTimer = setInterval(() => {
-      void refreshSnapshot();
-    }, 3000);
+    let disposed = false;
+    let pollTimeout: ReturnType<typeof setTimeout> | null = null;
+    const scheduleNextPoll = () => {
+      if (disposed) return;
+      const baseMs = realtimeConnectedRef.current ? 12_000 : 3_500;
+      const jitterMs = realtimeConnectedRef.current
+        ? Math.floor(Math.random() * 4_000) - 2_000
+        : Math.floor(Math.random() * 1_000) - 500;
+      pollTimeout = setTimeout(() => {
+        syncController.trigger(true);
+        scheduleNextPoll();
+      }, baseMs + jitterMs);
+    };
+    scheduleNextPoll();
 
     return () => {
-      clearInterval(pollTimer);
+      disposed = true;
+      if (pollTimeout) clearTimeout(pollTimeout);
+      syncController.cancel();
+      syncControllerRef.current = null;
       if (channel) {
         void channel.unsubscribe();
       }
     };
-  }, [session.id, refreshSnapshot]);
+  }, [session.id, performSnapshotFetch]);
 
   // Synchronized countdown timer
   const activeDeadline =
@@ -132,7 +223,9 @@ export function ProjectorSessionView({
     }
 
     const updateTimer = () => {
-      setRemainingSeconds(computeRemainingSeconds(activeDeadline));
+      setRemainingSeconds(
+        computeRemainingSeconds(activeDeadline, clockOffsetMsRef.current)
+      );
     };
 
     updateTimer();

@@ -143,13 +143,7 @@ export async function getProjectorSessionSnapshotAction(
 export async function joinGameSessionByPinAction(
   input: StudentJoinSessionInput
 ): Promise<ServiceResult<StudentParticipantSession>> {
-  const result = await registerStudentParticipantSession(input);
-  if (result.success) {
-    revalidatePath(`/dashboard/sessions/${result.data.sessionId}`);
-    revalidatePath(`/projector/${result.data.sessionId}`);
-    revalidatePath(`/play/${result.data.sessionId}`);
-  }
-  return result;
+  return registerStudentParticipantSession(input);
 }
 
 export async function leaveStudentSessionAction(): Promise<void> {
@@ -169,10 +163,6 @@ export async function submitLiveCompetitionAnswerAction(
   if (!result.success) {
     return result;
   }
-
-  revalidatePath(`/dashboard/sessions/${input.sessionId}`);
-  revalidatePath(`/projector/${input.sessionId}`);
-  revalidatePath(`/play/${input.sessionId}`);
 
   return {
     success: true,
@@ -199,11 +189,5 @@ export async function saveStudentExamDraftAnswerAction(
 export async function submitStudentExamAction(
   input: SubmitExamSessionInput
 ): Promise<ServiceResult<ExamSubmissionResult>> {
-  const result = await submitStudentExam(input);
-  if (result.success) {
-    revalidatePath(`/dashboard/sessions/${input.sessionId}`);
-    revalidatePath(`/projector/${input.sessionId}`);
-    revalidatePath(`/play/${input.sessionId}`);
-  }
-  return result;
+  return submitStudentExam(input);
 }

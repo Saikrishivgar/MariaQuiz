@@ -325,3 +325,4 @@ export function extractRequestOriginFromHeaders(headersLike: {
 
   return `${cleanProto}://${rawHost}`;
 }
+

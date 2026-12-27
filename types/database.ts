@@ -257,6 +257,7 @@ export type Database = {
           question_deadline_at: string | null;
           exam_deadline_at: string | null;
           allow_late_join: boolean;
+          state_version?: number;
           started_at: string | null;
           ended_at: string | null;
           created_at: string;
@@ -280,6 +281,7 @@ export type Database = {
           question_deadline_at?: string | null;
           exam_deadline_at?: string | null;
           allow_late_join?: boolean;
+          state_version?: number;
           started_at?: string | null;
           ended_at?: string | null;
           created_at?: string;
@@ -299,6 +301,7 @@ export type Database = {
           question_deadline_at?: string | null;
           exam_deadline_at?: string | null;
           allow_late_join?: boolean;
+          state_version?: number;
           started_at?: string | null;
           ended_at?: string | null;
           updated_at?: string;
@@ -710,6 +713,13 @@ export type Database = {
           is_correct: boolean | null;
           points_awarded: number | null;
         }[];
+      };
+      finalize_exam_session_participants: {
+        Args: {
+          p_session_id: string;
+          p_host_teacher_id: string;
+        };
+        Returns: number;
       };
     };
     Enums: {

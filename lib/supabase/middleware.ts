@@ -52,6 +52,47 @@ export function isGuestOnlyAuthRoute(pathname: string): boolean {
 }
 
 /**
+ * Fast-path prefixes that never require a Supabase Auth JWT verification
+ * round-trip inside request middleware (`proxy.ts`).
+ * Protected teacher API endpoints verify Supabase Auth explicitly inside their handlers.
+ */
+const MIDDLEWARE_AUTH_BYPASS_PREFIXES = [
+  "/api",
+  "/join",
+  "/play",
+  "/projector",
+] as const;
+
+/**
+ * Determines whether incoming request middleware should perform a remote
+ * `supabase.auth.getUser()` validation call.
+ *
+ * - Always `false` for `/api/*`, `/join/*`, `/play/*`, `/projector/*`
+ *   (accountless student traffic & JSON API routes).
+ * - Always `true` for protected teacher routes (fail closed).
+ * - For guest-only (`/login`, `/signup`) or other public routes: `true` ONLY
+ *   when a Supabase Auth cookie (`sb-*`) is actually present.
+ */
+export function shouldValidateSupabaseAuthSession(
+  pathname: string,
+  cookieNames: readonly string[]
+): boolean {
+  if (
+    MIDDLEWARE_AUTH_BYPASS_PREFIXES.some(
+      (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`)
+    )
+  ) {
+    return false;
+  }
+
+  if (isProtectedTeacherRoute(pathname)) {
+    return true;
+  }
+
+  return cookieNames.some((name) => name.startsWith("sb-"));
+}
+
+/**
  * Prevents open-redirect vulnerabilities and `/login` <-> `/signup` redirect loops.
  */
 export function sanitizeRedirectPath(
@@ -114,6 +155,17 @@ export function resolveAuthRouteDecision(params: {
 export async function updateSession(
   request: NextRequest
 ): Promise<NextResponse> {
+  const pathname = request.nextUrl.pathname;
+  const cookieNames = request.cookies.getAll().map((c) => c.name);
+
+  // Fast-path: Skip Supabase Auth client instantiation and remote JWT round-trip
+  // for accountless student routes, API handlers, and cookie-less public pages.
+  if (!shouldValidateSupabaseAuthSession(pathname, cookieNames)) {
+    return NextResponse.next({
+      request,
+    });
+  }
+
   let supabaseResponse = NextResponse.next({
     request,
   });
@@ -122,7 +174,7 @@ export async function updateSession(
   // protection on protected teacher routes to fail closed.
   if (!isSupabaseConfigured()) {
     const decision = resolveAuthRouteDecision({
-      pathname: request.nextUrl.pathname,
+      pathname,
       isAuthenticatedTeacher: false,
     });
 

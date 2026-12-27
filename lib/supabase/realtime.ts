@@ -41,20 +41,30 @@ export interface GameSessionRealtimeHandlers {
   readonly onDatabaseSyncRequested?: (reason: string) => void;
 }
 
+export interface GameSessionChannelOptions {
+  readonly role?: "student" | "projector" | "teacher";
+  readonly onConnectionStateChange?: (connected: boolean) => void;
+}
+
 /**
  * Configures a Supabase Realtime channel for a multiplayer MariaQuiz game session.
- * Supports:
- * 1. Live Presence synchronization (students joining, connected status, leaving).
- * 2. Broadcast events for low-latency question state transitions and leaderboard updates.
- * 3. PostgreSQL Changes (`postgres_changes`) on `game_sessions` and `game_participants`
- *    for authoritative database synchronization across teacher, student, and projector screens.
+ * Role-aware subscription eliminates O(N^2) DB/Realtime feedback storms:
+ * - `"student"`: subscribes only to `broadcast` (`state_change`, `leaderboard`)
+ *   and `postgres_changes` on `game_sessions` (`id=eq.${sessionId}`). Does NOT
+ *   subscribe to `game_participants` updates or re-fetch on other students' events.
+ * - `"teacher"` / `"projector"`: additionally listens to `presence`,
+ *   `broadcast:participant_answered`, and `game_participants` INSERT/DELETE only
+ *   (ignoring heartbeat `UPDATE` churn).
  */
 export function createGameSessionChannel(
   supabase: BrowserSupabaseClient,
   sessionId: string,
   handlers: GameSessionRealtimeHandlers,
-  presenceKey?: string
+  presenceKey?: string,
+  options: GameSessionChannelOptions = {}
 ): RealtimeChannel {
+  const role = options.role ?? "projector";
+  const isStudent = role === "student";
   const channelName = getGameSessionChannelName(sessionId);
 
   const channel = supabase.channel(channelName, {
@@ -68,59 +78,73 @@ export function createGameSessionChannel(
     },
   });
 
-  // 1. Presence: Synchronize active student participants in the game lobby/session
-  channel.on("presence", { event: "sync" }, () => {
-    if (!handlers.onParticipantsSync) return;
+  // 1. Presence: Teacher & Projector monitor active student roster without DB read storms
+  if (!isStudent) {
+    channel.on("presence", { event: "sync" }, () => {
+      if (!handlers.onParticipantsSync) return;
 
-    const presenceState = channel.presenceState<RealtimeParticipantPresence>();
-    const activeParticipants: RealtimeParticipantPresence[] = [];
+      const presenceState =
+        channel.presenceState<RealtimeParticipantPresence>();
+      const activeParticipants: RealtimeParticipantPresence[] = [];
 
-    for (const entries of Object.values(presenceState)) {
-      for (const entry of entries) {
-        if (entry.participantId && entry.nickname) {
-          activeParticipants.push({
-            participantId: entry.participantId,
-            nickname: entry.nickname,
-            joinedAt: entry.joinedAt,
+      for (const entries of Object.values(presenceState)) {
+        for (const entry of entries) {
+          if (entry.participantId && entry.nickname) {
+            activeParticipants.push({
+              participantId: entry.participantId,
+              nickname: entry.nickname,
+              joinedAt: entry.joinedAt,
+              isConnected: true,
+            });
+          }
+        }
+      }
+
+      handlers.onParticipantsSync(activeParticipants);
+    });
+
+    channel.on("presence", { event: "join" }, ({ newPresences }) => {
+      for (const entry of newPresences) {
+        const candidate =
+          entry as unknown as Partial<RealtimeParticipantPresence>;
+        if (
+          candidate.participantId &&
+          candidate.nickname &&
+          candidate.joinedAt
+        ) {
+          handlers.onParticipantJoined?.({
+            participantId: candidate.participantId,
+            nickname: candidate.nickname,
+            joinedAt: candidate.joinedAt,
             isConnected: true,
           });
         }
       }
-    }
+      // Do NOT trigger a DB snapshot fetch on every presence join event;
+      // postgres_changes INSERT handles authoritative roster sync cleanly.
+    });
 
-    handlers.onParticipantsSync(activeParticipants);
-  });
-
-  channel.on("presence", { event: "join" }, ({ newPresences }) => {
-    for (const entry of newPresences) {
-      const candidate = entry as unknown as Partial<RealtimeParticipantPresence>;
-      if (candidate.participantId && candidate.nickname && candidate.joinedAt) {
-        handlers.onParticipantJoined?.({
-          participantId: candidate.participantId,
-          nickname: candidate.nickname,
-          joinedAt: candidate.joinedAt,
-          isConnected: true,
-        });
+    channel.on("presence", { event: "leave" }, ({ leftPresences }) => {
+      for (const entry of leftPresences) {
+        const candidate =
+          entry as unknown as Partial<RealtimeParticipantPresence>;
+        if (
+          candidate.participantId &&
+          candidate.nickname &&
+          candidate.joinedAt
+        ) {
+          handlers.onParticipantLeft?.({
+            participantId: candidate.participantId,
+            nickname: candidate.nickname,
+            joinedAt: candidate.joinedAt,
+            isConnected: false,
+          });
+        }
       }
-    }
-    handlers.onDatabaseSyncRequested?.("presence:join");
-  });
+    });
+  }
 
-  channel.on("presence", { event: "leave" }, ({ leftPresences }) => {
-    for (const entry of leftPresences) {
-      const candidate = entry as unknown as Partial<RealtimeParticipantPresence>;
-      if (candidate.participantId && candidate.nickname && candidate.joinedAt) {
-        handlers.onParticipantLeft?.({
-          participantId: candidate.participantId,
-          nickname: candidate.nickname,
-          joinedAt: candidate.joinedAt,
-          isConnected: false,
-        });
-      }
-    }
-  });
-
-  // 2. Broadcast: Live game state transitions & leaderboard updates
+  // 2. Broadcast: Low-latency game state transitions & leaderboard updates
   channel.on(
     "broadcast",
     { event: REALTIME_EVENTS.SESSION_STATE_CHANGE },
@@ -132,13 +156,16 @@ export function createGameSessionChannel(
     }
   );
 
-  channel.on(
-    "broadcast",
-    { event: REALTIME_EVENTS.PARTICIPANT_ANSWERED },
-    () => {
-      handlers.onDatabaseSyncRequested?.("broadcast:participant_answered");
-    }
-  );
+  // Only teacher/projector need live answer count refreshes when students answer
+  if (!isStudent) {
+    channel.on(
+      "broadcast",
+      { event: REALTIME_EVENTS.PARTICIPANT_ANSWERED },
+      () => {
+        handlers.onDatabaseSyncRequested?.("broadcast:participant_answered");
+      }
+    );
+  }
 
   channel.on(
     "broadcast",
@@ -171,18 +198,34 @@ export function createGameSessionChannel(
     }
   );
 
-  channel.on(
-    "postgres_changes",
-    {
-      event: "*",
-      schema: "public",
-      table: "game_participants",
-      filter: `session_id=eq.${sessionId}`,
-    },
-    () => {
-      handlers.onDatabaseSyncRequested?.("postgres:game_participants");
-    }
-  );
+  // Only teacher/projector listen to participant INSERT/DELETE (never UPDATE heartbeat churn)
+  if (!isStudent) {
+    channel.on(
+      "postgres_changes",
+      {
+        event: "INSERT",
+        schema: "public",
+        table: "game_participants",
+        filter: `session_id=eq.${sessionId}`,
+      },
+      () => {
+        handlers.onDatabaseSyncRequested?.("postgres:game_participants:insert");
+      }
+    );
+
+    channel.on(
+      "postgres_changes",
+      {
+        event: "DELETE",
+        schema: "public",
+        table: "game_participants",
+        filter: `session_id=eq.${sessionId}`,
+      },
+      () => {
+        handlers.onDatabaseSyncRequested?.("postgres:game_participants:delete");
+      }
+    );
+  }
 
   return channel;
 }
