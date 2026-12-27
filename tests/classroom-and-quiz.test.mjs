@@ -1060,3 +1060,159 @@ ANSWER: D`);
   assert.equal(bulkResult.data[0].points, 1200);
 });
 
+test("9. Classroom Service falls back cleanly when `classrooms.description` is missing from schema cache (PGRST204)", async () => {
+  const schemaCacheError = {
+    code: "PGRST204",
+    message:
+      "Could not find the 'description' column of 'classrooms' in the schema cache",
+  };
+
+  const legacyRow = {
+    id: CLASSROOM_1,
+    teacher_id: TEACHER_A,
+    name: "sk1",
+    subject: "eng",
+    grade_level: "12",
+    join_code: "ENG12A",
+    is_archived: false,
+    created_at: "2026-12-27T00:00:00Z",
+    updated_at: "2026-12-27T00:00:00Z",
+  };
+
+  const createPayloads = [];
+  const updatePayloads = [];
+
+  const mockSupabase = {
+    auth: {
+      getUser: async () => ({
+        data: {
+          user: {
+            id: TEACHER_A,
+            email: "sai@mariaquiz.edu",
+            user_metadata: { role: "teacher" },
+          },
+        },
+        error: null,
+      }),
+    },
+    from: (table) => {
+      if (table === "quizzes" || table === "questions") {
+        const b = {
+          select: () => b,
+          eq: () => b,
+          in: () => b,
+          order: async () => ({ data: [], error: null }),
+          then: (resolve, reject) =>
+            Promise.resolve({ data: [], error: null }).then(resolve, reject),
+        };
+        return b;
+      }
+
+      let mode = "select";
+      let selectedCols = "";
+      let payload = null;
+      const b = {
+        select: (cols = "") => {
+          selectedCols = cols;
+          return b;
+        },
+        insert: (p) => {
+          mode = "insert";
+          payload = p;
+          createPayloads.push(p);
+          return b;
+        },
+        update: (p) => {
+          mode = "update";
+          payload = p;
+          updatePayloads.push(p);
+          return b;
+        },
+        eq: () => b,
+        order: async () => {
+          if (selectedCols.includes("description")) {
+            return { data: null, error: schemaCacheError };
+          }
+          return { data: [legacyRow], error: null };
+        },
+        maybeSingle: async () => {
+          if (selectedCols.includes("description")) {
+            return { data: null, error: schemaCacheError };
+          }
+          return { data: legacyRow, error: null };
+        },
+        single: async () => {
+          if (
+            selectedCols.includes("description") ||
+            (payload && "description" in payload)
+          ) {
+            return { data: null, error: schemaCacheError };
+          }
+          if (mode === "insert" || mode === "update") {
+            return {
+              data: { ...legacyRow, ...payload },
+              error: null,
+            };
+          }
+          return { data: legacyRow, error: null };
+        },
+      };
+      return b;
+    },
+  };
+
+  const deps = {
+    isConfigured: () => true,
+    getSupabaseClient: async () => mockSupabase,
+  };
+
+  // 1. createClassroom retries without description
+  const created = await createClassroom(
+    {
+      name: "sk1",
+      subject: "eng",
+      gradeLevel: "12",
+      description: "Optional notes",
+    },
+    deps
+  );
+  assert.equal(created.success, true);
+  assert.equal(created.data.name, "sk1");
+  assert.equal(created.data.description, null);
+  assert.equal("description" in createPayloads[0], true);
+  assert.equal("description" in createPayloads[1], false);
+
+  // 2. listTeacherClassrooms retries without description
+  const listed = await listTeacherClassrooms(deps);
+  assert.equal(listed.success, true);
+  assert.equal(listed.data.length, 1);
+  assert.equal(listed.data[0].description, null);
+
+  // 3. getTeacherClassroomById retries without description
+  const fetched = await getTeacherClassroomById(CLASSROOM_1, deps);
+  assert.equal(fetched.success, true);
+  assert.equal(fetched.data.id, CLASSROOM_1);
+  assert.equal(fetched.data.description, null);
+
+  // 4. updateClassroom retries without description
+  const updated = await updateClassroom(
+    CLASSROOM_1,
+    {
+      name: "sk1-updated",
+      subject: "eng",
+      gradeLevel: "12",
+      description: "Updated notes",
+      isArchived: false,
+    },
+    deps
+  );
+  assert.equal(updated.success, true);
+  assert.equal(updated.data.name, "sk1-updated");
+  assert.equal("description" in updatePayloads[0], true);
+  assert.equal("description" in updatePayloads[1], false);
+
+  // Verify Phase 6 SQL migration includes PostgREST schema reload
+  const phase6Sql = fs.readFileSync(PHASE6_MIGRATION_PATH, "utf8");
+  assert.match(phase6Sql, /notify\s+pgrst,\s*'reload\s+schema'/i);
+});
+

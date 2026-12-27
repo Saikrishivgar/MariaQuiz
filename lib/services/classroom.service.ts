@@ -48,10 +48,36 @@ export function generateClassroomJoinCode(length = 6): string {
 }
 
 type ClassroomRow = Database["public"]["Tables"]["classrooms"]["Row"];
+type LegacyCompatibleClassroomRow = Omit<ClassroomRow, "description"> & {
+  readonly description?: string | null;
+};
 type QuizRow = Database["public"]["Tables"]["quizzes"]["Row"];
 
+const CLASSROOM_SELECT_WITH_DESCRIPTION =
+  "id, teacher_id, name, subject, grade_level, description, join_code, is_archived, created_at, updated_at";
+const CLASSROOM_SELECT_LEGACY =
+  "id, teacher_id, name, subject, grade_level, join_code, is_archived, created_at, updated_at";
+
+function isMissingClassroomDescriptionColumnError(
+  error: { readonly code?: string; readonly message?: string } | null | undefined
+): boolean {
+  if (!error) return false;
+  const code = (error.code ?? "").toUpperCase();
+  const message = (error.message ?? "").toLowerCase();
+  if (!message.includes("description")) {
+    return false;
+  }
+  return (
+    code === "PGRST204" ||
+    code === "42703" ||
+    message.includes("schema cache") ||
+    message.includes("does not exist") ||
+    message.includes("could not find")
+  );
+}
+
 function mapClassroomRow(
-  row: ClassroomRow,
+  row: LegacyCompatibleClassroomRow,
   quizCount = 0
 ): ClassroomRecord {
   return {
@@ -136,13 +162,28 @@ export async function listTeacherClassrooms(
     }
     const teacherId = authResult.data;
 
-    const { data: classrooms, error: classroomsError } = await supabase
+    let classrooms: LegacyCompatibleClassroomRow[] | null = null;
+    let classroomsError: { readonly code?: string; readonly message: string } | null =
+      null;
+
+    const primaryRes = await supabase
       .from("classrooms")
-      .select(
-        "id, teacher_id, name, subject, grade_level, description, join_code, is_archived, created_at, updated_at"
-      )
+      .select(CLASSROOM_SELECT_WITH_DESCRIPTION)
       .eq("teacher_id", teacherId)
       .order("updated_at", { ascending: false });
+
+    classrooms = primaryRes.data as LegacyCompatibleClassroomRow[] | null;
+    classroomsError = primaryRes.error;
+
+    if (isMissingClassroomDescriptionColumnError(classroomsError)) {
+      const legacyRes = await supabase
+        .from("classrooms")
+        .select(CLASSROOM_SELECT_LEGACY)
+        .eq("teacher_id", teacherId)
+        .order("updated_at", { ascending: false });
+      classrooms = legacyRes.data as LegacyCompatibleClassroomRow[] | null;
+      classroomsError = legacyRes.error;
+    }
 
     if (classroomsError) {
       return {
@@ -239,13 +280,28 @@ export async function getTeacherClassroomById(
     }
     const teacherId = authResult.data;
 
-    const { data: classroom, error: classroomError } = await supabase
+    let classroom: LegacyCompatibleClassroomRow | null = null;
+    let classroomError: { readonly code?: string; readonly message: string } | null =
+      null;
+
+    const primaryRes = await supabase
       .from("classrooms")
-      .select(
-        "id, teacher_id, name, subject, grade_level, description, join_code, is_archived, created_at, updated_at"
-      )
+      .select(CLASSROOM_SELECT_WITH_DESCRIPTION)
       .eq("id", idParsed.data)
       .maybeSingle();
+
+    classroom = primaryRes.data as LegacyCompatibleClassroomRow | null;
+    classroomError = primaryRes.error;
+
+    if (isMissingClassroomDescriptionColumnError(classroomError)) {
+      const legacyRes = await supabase
+        .from("classrooms")
+        .select(CLASSROOM_SELECT_LEGACY)
+        .eq("id", idParsed.data)
+        .maybeSingle();
+      classroom = legacyRes.data as LegacyCompatibleClassroomRow | null;
+      classroomError = legacyRes.error;
+    }
 
     if (classroomError) {
       return {
@@ -428,21 +484,40 @@ export async function createClassroom(
 
     const joinCode = parsed.data.joinCode ?? generateClassroomJoinCode(6);
 
-    const { data: created, error: insertError } = await supabase
+    const baseInsertPayload = {
+      teacher_id: teacherId,
+      name: parsed.data.name,
+      subject: parsed.data.subject,
+      grade_level: parsed.data.gradeLevel,
+      join_code: joinCode,
+      is_archived: false,
+    };
+
+    let created: LegacyCompatibleClassroomRow | null = null;
+    let insertError: { readonly code?: string; readonly message: string } | null =
+      null;
+
+    const primaryInsert = await supabase
       .from("classrooms")
       .insert({
-        teacher_id: teacherId,
-        name: parsed.data.name,
-        subject: parsed.data.subject,
-        grade_level: parsed.data.gradeLevel,
+        ...baseInsertPayload,
         description: parsed.data.description,
-        join_code: joinCode,
-        is_archived: false,
       })
-      .select(
-        "id, teacher_id, name, subject, grade_level, description, join_code, is_archived, created_at, updated_at"
-      )
+      .select(CLASSROOM_SELECT_WITH_DESCRIPTION)
       .single();
+
+    created = primaryInsert.data as LegacyCompatibleClassroomRow | null;
+    insertError = primaryInsert.error;
+
+    if (isMissingClassroomDescriptionColumnError(insertError)) {
+      const legacyInsert = await supabase
+        .from("classrooms")
+        .insert(baseInsertPayload)
+        .select(CLASSROOM_SELECT_LEGACY)
+        .single();
+      created = legacyInsert.data as LegacyCompatibleClassroomRow | null;
+      insertError = legacyInsert.error;
+    }
 
     if (insertError || !created) {
       const isDuplicateCode =
@@ -598,22 +673,43 @@ export async function updateClassroom(
       };
     }
 
-    const { data: updated, error: updateError } = await supabase
+    const baseUpdatePayload = {
+      name: parsed.data.name,
+      subject: parsed.data.subject,
+      grade_level: parsed.data.gradeLevel,
+      is_archived: parsed.data.isArchived,
+      updated_at: new Date().toISOString(),
+    };
+
+    let updated: LegacyCompatibleClassroomRow | null = null;
+    let updateError: { readonly code?: string; readonly message: string } | null =
+      null;
+
+    const primaryUpdate = await supabase
       .from("classrooms")
       .update({
-        name: parsed.data.name,
-        subject: parsed.data.subject,
-        grade_level: parsed.data.gradeLevel,
+        ...baseUpdatePayload,
         description: parsed.data.description,
-        is_archived: parsed.data.isArchived,
-        updated_at: new Date().toISOString(),
       })
       .eq("id", idParsed.data)
       .eq("teacher_id", teacherId)
-      .select(
-        "id, teacher_id, name, subject, grade_level, description, join_code, is_archived, created_at, updated_at"
-      )
+      .select(CLASSROOM_SELECT_WITH_DESCRIPTION)
       .single();
+
+    updated = primaryUpdate.data as LegacyCompatibleClassroomRow | null;
+    updateError = primaryUpdate.error;
+
+    if (isMissingClassroomDescriptionColumnError(updateError)) {
+      const legacyUpdate = await supabase
+        .from("classrooms")
+        .update(baseUpdatePayload)
+        .eq("id", idParsed.data)
+        .eq("teacher_id", teacherId)
+        .select(CLASSROOM_SELECT_LEGACY)
+        .single();
+      updated = legacyUpdate.data as LegacyCompatibleClassroomRow | null;
+      updateError = legacyUpdate.error;
+    }
 
     if (updateError || !updated) {
       return {

@@ -190,3 +190,6 @@ revoke all on function public.enforce_classroom_ownership_immutability() from pu
 revoke all on function public.enforce_quiz_ownership_and_classroom_integrity() from public, anon, authenticated;
 revoke all on function public.validate_question_options_and_correct_answer() from public, anon, authenticated;
 
+-- Reload PostgREST schema cache so the new `classrooms.description` column is recognized immediately.
+notify pgrst, 'reload schema';
+
